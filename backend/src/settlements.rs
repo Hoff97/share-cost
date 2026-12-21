@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -16,156 +18,208 @@ pub struct Settlement {
     pub amount: f64,
 }
 
+/// Beyond this many unsettled people the exact search gets too expensive.
+const MAX_EXACT_PEOPLE: usize = 20;
+
+/// `cents > 0`: is owed money, `cents < 0`: owes money. `weight` is in [0, 1).
 #[derive(Debug, Clone)]
 struct Person {
     id: Uuid,
     name: String,
-    amount: f64,
+    cents: i64,
+    weight: f64,
 }
 
-/// Greedily settle a group of people whose balances sum to ~0: largest
-/// debtor pays largest creditor, repeat. Ported 1:1 from settlements.ts's
-/// `greedySettle` (same sort direction, same 0.005 epsilon).
-fn greedy_settle(group: &[Person]) -> Vec<Settlement> {
-    let mut debtors: Vec<Person> = group
+/// `from`/`to` are indices into the list of people being settled.
+#[derive(Debug, Clone)]
+struct Transfer {
+    from: usize,
+    to: usize,
+    cents: i64,
+}
+
+/// Pseudo-random number in [0, 1) that only depends on the member, never on
+/// balances or on who else is in the group. FNV-1a plus murmur3's finalizer:
+/// without the latter, similar ids get evenly spaced weights, which makes
+/// different plans score exactly the same.
+fn member_weight(id: &Uuid) -> f64 {
+    let mut hash = id
+        .to_string()
+        .bytes()
+        .fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    hash = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
+    hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
+    hash ^= hash >> 16;
+    f64::from(hash) / 4_294_967_296.0
+}
+
+/// Everybody with a non-zero balance in whole cents, in fixed (weight) order.
+/// Rounds such that balances summing to zero still do so in cents: round
+/// everyone down, then hand the missing cents to the largest fractions. Paying
+/// whole cents doesn't change fractions, so it can't change the rounding.
+fn to_people(balances: &[Balance]) -> Vec<Person> {
+    const FRACTION_STEPS: i64 = 10_000; // coarse enough to hide floating point noise
+    let mut people: Vec<(Person, i64)> = balances
         .iter()
-        .filter(|p| p.amount < -0.005)
-        .map(|p| Person { id: p.id, name: p.name.clone(), amount: p.amount.abs() })
+        .map(|b| {
+            let steps = (b.balance * 100.0 * FRACTION_STEPS as f64 + 0.5).floor() as i64;
+            let person = Person {
+                id: b.user_id,
+                name: b.user_name.clone(),
+                cents: steps.div_euclid(FRACTION_STEPS),
+                weight: member_weight(&b.user_id),
+            };
+            (person, steps.rem_euclid(FRACTION_STEPS))
+        })
         .collect();
-    let mut creditors: Vec<Person> = group.iter().filter(|p| p.amount > 0.005).cloned().collect();
-    debtors.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap());
-    creditors.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap());
+    people.sort_by(|(a, _), (b, _)| b.weight.total_cmp(&a.weight).then(a.id.cmp(&b.id)));
 
-    let mut res = Vec::new();
-    let (mut di, mut ci) = (0usize, 0usize);
-    while di < debtors.len() && ci < creditors.len() {
-        let transfer = debtors[di].amount.min(creditors[ci].amount);
-        if transfer > 0.005 {
-            res.push(Settlement {
-                from: debtors[di].id,
-                from_name: debtors[di].name.clone(),
-                to: creditors[ci].id,
-                to_name: creditors[ci].name.clone(),
-                amount: (transfer * 100.0).round() / 100.0,
-            });
-        }
-        debtors[di].amount -= transfer;
-        creditors[ci].amount -= transfer;
-        if debtors[di].amount < 0.005 {
-            di += 1;
-        }
-        if creditors[ci].amount < 0.005 {
-            ci += 1;
-        }
+    let fraction_sum: i64 = people.iter().map(|(_, fraction)| fraction).sum();
+    let missing_cents = (fraction_sum + FRACTION_STEPS / 2) / FRACTION_STEPS;
+    let mut by_fraction: Vec<usize> = (0..people.len()).collect();
+    by_fraction.sort_by_key(|&i| std::cmp::Reverse(people[i].1)); // stable
+    for &i in by_fraction.iter().take(missing_cents as usize) {
+        people[i].0.cents += 1;
     }
-    res
+
+    people.into_iter().map(|(person, _)| person).filter(|p| p.cents != 0).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn backtrack(
+/// Settle the given members of `people` by walking debtors and creditors in
+/// the order given.
+fn settle_in_order(people: &[Person], group: &[usize]) -> Vec<Transfer> {
+    let mut debtors = group.iter().map(|&i| (i, -people[i].cents)).filter(|&(_, cents)| cents > 0);
+    let mut creditors = group.iter().map(|&i| (i, people[i].cents)).filter(|&(_, cents)| cents > 0);
+    let mut transfers = Vec::new();
+    let (mut debtor, mut creditor) = (debtors.next(), creditors.next());
+    while let (Some((from, owes)), Some((to, owed))) = (debtor, creditor) {
+        let cents = owes.min(owed);
+        transfers.push(Transfer { from, to, cents });
+        debtor = if owes == cents { debtors.next() } else { Some((from, owes - cents)) };
+        creditor = if owed == cents { creditors.next() } else { Some((to, owed - cents)) };
+    }
+    transfers
+}
+
+/// A zero-sum group of people that can't be split into smaller ones.
+struct Group {
     mask: usize,
-    n: usize,
-    dp: &[i16],
-    zero_subsets: &[usize],
-    people: &[Person],
-    groups: &mut Vec<Vec<Person>>,
-) -> bool {
-    if mask == 0 {
-        return true;
-    }
-    if dp[mask] < 0 {
-        return false;
-    }
-    for &zs in zero_subsets {
-        if (mask & zs) == zs && dp[mask ^ zs] == dp[mask] - 1 {
-            let group_people: Vec<Person> = (0..n).filter(|i| zs & (1 << i) != 0).map(|i| people[i].clone()).collect();
-            groups.push(group_people);
-            return backtrack(mask ^ zs, n, dp, zero_subsets, people, groups);
-        }
-    }
-    false
+    transfers: Vec<Transfer>,
+    score: f64,
 }
 
-/// Minimum-transfers debt simplification - a faithful port of
-/// frontend/src/settlements.ts's `calculateSettlements` (bitmask DP over
-/// zero-sum subsets of the group's net balances, picking the partition that
-/// maximizes subset count since each k-person subset only needs k-1
-/// transfers to settle internally). Must stay byte-for-byte in step with
-/// the TS version - same iteration order throughout, since for some balance
-/// sets multiple minimum-transfer solutions exist and only matching
-/// iteration/tie-break order guarantees both implementations pick the same
-/// one, not just the same transfer count. See testdata/settlement_fixtures.json
-/// for the shared parity tests that pin this down.
-pub fn calculate_settlements(balances: &[Balance]) -> Vec<Settlement> {
-    if balances.is_empty() {
-        return Vec::new();
-    }
+struct PlanSearch {
+    max_groups: Vec<u8>,
+    groups_by_lowest: Vec<Vec<Group>>,
+    /// mask -> (score, index of the group containing the mask's lowest member)
+    plans: HashMap<usize, (f64, usize)>,
+}
 
-    let people: Vec<Person> = balances
-        .iter()
-        .filter(|b| b.balance.abs() > 0.005)
-        .map(|b| Person { id: b.user_id, name: b.user_name.clone(), amount: (b.balance * 100.0).round() / 100.0 })
-        .collect();
-    if people.is_empty() {
-        return Vec::new();
-    }
-
-    let n = people.len();
-    if n > 20 {
-        // Fallback to simple greedy for very large groups.
-        return greedy_settle(&people);
-    }
-
-    // Precompute subset sums (integer cents to avoid float drift).
-    let cents: Vec<i32> = people.iter().map(|p| (p.amount * 100.0).round() as i32).collect();
-    let total_subsets = 1usize << n;
-    let mut subset_sum = vec![0i32; total_subsets];
-    for mask in 1..total_subsets {
-        let lsb = mask & mask.wrapping_neg();
-        let bit = lsb.trailing_zeros() as usize;
-        subset_sum[mask] = subset_sum[mask ^ lsb] + cents[bit];
-    }
-
-    // dp[mask] = max number of independent zero-sum subsets using exactly
-    // the people in mask; -1 = not achievable.
-    let mut dp = vec![-1i16; total_subsets];
-    dp[0] = 0;
-
-    // Every zero-sum subset with at least 2 members, in ascending-mask order.
-    let mut zero_subsets: Vec<usize> = Vec::new();
-    for mask in 1..total_subsets {
-        if subset_sum[mask] == 0 {
-            zero_subsets.push(mask);
+impl PlanSearch {
+    fn best_score(&mut self, mask: usize) -> f64 {
+        if mask == 0 {
+            return 0.0;
         }
-    }
-
-    for mask in 1..total_subsets {
-        // The whole mask can always be treated as one group if it itself
-        // sums to zero.
-        if subset_sum[mask] == 0 && dp[mask] < 1 {
-            dp[mask] = 1;
+        if let Some(&(score, _)) = self.plans.get(&mask) {
+            return score;
         }
-        if dp[mask] < 0 {
-            continue;
-        }
-        for &zs in &zero_subsets {
-            if mask & zs == 0 {
-                let combined = mask | zs;
-                if dp[combined] < dp[mask] + 1 {
-                    dp[combined] = dp[mask] + 1;
-                }
+        let lowest = mask.trailing_zeros() as usize;
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..self.groups_by_lowest[lowest].len() {
+            let Group { mask: group_mask, score: group_score, .. } = self.groups_by_lowest[lowest][i];
+            if mask & group_mask != group_mask {
+                continue;
+            }
+            let rest = mask ^ group_mask;
+            if self.max_groups[rest] + 1 != self.max_groups[mask] {
+                continue;
+            }
+            let score = group_score + self.best_score(rest);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, i));
             }
         }
+        let best = best.expect("a zero-sum mask always splits into zero-sum groups");
+        self.plans.insert(mask, best);
+        best.0
+    }
+}
+
+/// Split people into as many zero-sum groups as possible (a group of k needs
+/// k-1 transfers, so more groups = fewer transfers) and settle each. Among
+/// equally short plans, picks the one with the highest score, see
+/// `calculate_settlements`. Returns None if the balances don't sum to zero.
+fn settle_exactly(people: &[Person]) -> Option<Vec<Transfer>> {
+    let n = people.len();
+    if people.iter().map(|p| p.cents).sum::<i64>() != 0 {
+        return None;
+    }
+    let total = 1usize << n;
+
+    // max_groups[mask]: how many disjoint zero-sum groups fit into mask
+    let mut sums = vec![0i64; total];
+    let mut max_groups = vec![0u8; total];
+    let mut groups_by_lowest: Vec<Vec<Group>> = (0..n).map(|_| Vec::new()).collect();
+    for mask in 1..total {
+        let lowest = mask.trailing_zeros() as usize;
+        sums[mask] = sums[mask & (mask - 1)] + people[lowest].cents;
+        let members = (0..n).filter(|i| mask & (1 << i) != 0);
+        let most = members.clone().map(|i| max_groups[mask ^ (1 << i)]).max().unwrap_or(0);
+        max_groups[mask] = if sums[mask] == 0 { most + 1 } else { most };
+        if sums[mask] == 0 && most == 0 {
+            let transfers = settle_in_order(people, &members.collect::<Vec<_>>());
+            let score = transfers
+                .iter()
+                .fold(0.0, |sum, t| sum + t.cents as f64 * people[t.from].weight * people[t.to].weight);
+            groups_by_lowest[lowest].push(Group { mask, transfers, score });
+        }
     }
 
-    let full_mask = total_subsets - 1;
-    let mut groups: Vec<Vec<Person>> = Vec::new();
-
-    if dp[full_mask] > 0 && backtrack(full_mask, n, &dp, &zero_subsets, &people, &mut groups) {
-        return groups.iter().flat_map(|g| greedy_settle(g)).collect();
+    let mut search = PlanSearch { max_groups, groups_by_lowest, plans: HashMap::new() };
+    let mut mask = total - 1;
+    search.best_score(mask);
+    let mut transfers = Vec::new();
+    while mask != 0 {
+        let group = &search.groups_by_lowest[mask.trailing_zeros() as usize][search.plans[&mask].1];
+        transfers.extend(group.transfers.iter().cloned());
+        mask ^= group.mask;
     }
+    Some(transfers)
+}
 
-    greedy_settle(&people)
+/// Calculate the minimum number of transfers that settles all debts.
+///
+/// Usually many plans are equally short. Which one is picked must not depend
+/// on the open amounts: otherwise recording one suggested payment reshuffles
+/// who everybody else should pay. So we pick the plan maximizing
+///
+///   sum over transfers of: amount * weight(from) * weight(to)
+///
+/// with fixed member weights. As this is a plain sum over the transfers, if a
+/// plan is the best one, it is still the best one with a transfer taken out
+/// (a better remainder would also have made a better plan before). Within a
+/// group, the best plan is matching debtors and creditors in weight order
+/// (rearrangement inequality), which is what `settle_in_order` does.
+///
+/// Mirrors frontend/src/settlements.ts, both must return the same plan. See
+/// testdata/settlement_fixtures.json for the shared parity tests.
+pub fn calculate_settlements(balances: &[Balance]) -> Vec<Settlement> {
+    let people = to_people(balances);
+    let exact = if people.len() <= MAX_EXACT_PEOPLE { settle_exactly(&people) } else { None };
+    let mut transfers =
+        exact.unwrap_or_else(|| settle_in_order(&people, &(0..people.len()).collect::<Vec<_>>()));
+
+    transfers.sort_by_key(|t| (t.from, t.to));
+    transfers
+        .into_iter()
+        .map(|t| Settlement {
+            from: people[t.from].id,
+            from_name: people[t.from].name.clone(),
+            to: people[t.to].id,
+            to_name: people[t.to].name.clone(),
+            amount: t.cents as f64 / 100.0,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -237,12 +291,8 @@ mod tests {
 
     // Shared with frontend/src/settlements.test.ts's own test suite - both
     // load this same file and must agree on every case, proving this port
-    // is a faithful match rather than just "close enough". Fixtures are
-    // chosen small enough (2-4 people) that the optimal minimum-transfer
-    // solution is genuinely unique, so comparing as an order-insensitive
-    // set is enough - this doesn't depend on both implementations breaking
-    // DP ties identically, only on picking the same one-and-only-optimal
-    // answer.
+    // is a faithful match rather than just "close enough". Includes groups with
+    // several equally short plans, where both must pick the same one.
     #[derive(serde::Deserialize)]
     struct Fixture {
         name: String,
